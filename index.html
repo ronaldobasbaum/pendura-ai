@@ -3652,19 +3652,9 @@ async function handleAuth(event, session) {
       return;
     }
     currentUser = session.user;
-    let { data: profile, error: profileError } = await db.from('profiles').select('*').eq('id', currentUser.id).single();
-    if (profileError?.code === 'PGRST116') {
-      const profileName = currentUser.user_metadata?.name || currentUser.name || currentUser.email;
-      const registration = await db.rpc('pendura_register_profile', {
-        p_email: currentUser.email,
-        p_name: profileName
-      });
-      if (registration.error) throw registration.error;
-      profile = registration.data;
-      profileError = null;
-    }
+    let { data: profile, error: profileError } = await db
+      .from('profiles').select('*').eq('id', currentUser.id).maybeSingle();
     if (profileError) {
-      console.error('profile error:', profileError);
       if (profileError.message?.includes('JWT')) {
         await db.auth.signOut();
         showLoading(false);
@@ -3672,6 +3662,16 @@ async function handleAuth(event, session) {
         showToast('Sessão expirada. Faça login novamente.', true);
         return;
       }
+      throw profileError;
+    }
+    if (!profile) {
+      const profileName = currentUser.user_metadata?.name || currentUser.name || currentUser.email;
+      const registration = await db.rpc('pendura_register_profile', {
+        p_email: currentUser.email,
+        p_name: profileName
+      });
+      if (registration.error) throw registration.error;
+      profile = registration.data;
     }
     currentProfile = profile;
     if (!profile || !profile.is_approved) {
