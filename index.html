@@ -2559,11 +2559,21 @@ function renderTopProducts() {
 
 // ===== EXTRATO MODAL =====
 let extratoClientCode = null;
+
+function getStatementMovements(clientCode) {
+  return data.movements.filter(m => m.clientCode === clientCode).sort((a, b) => {
+    const byDate = a.date.localeCompare(b.date);
+    if (byDate) return byDate;
+    // No mesmo dia, venda e pagamentos seguem o horário de registro.
+    return (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0);
+  });
+}
+
 function openExtrato(clientCode) {
   extratoClientCode = clientCode;
   const cli=data.clients.find(c=>c.code===clientCode);
   if(!cli) return;
-  const mvs=data.movements.filter(m=>m.clientCode===clientCode).sort((a,b)=>a.date.localeCompare(b.date));
+  const mvs = getStatementMovements(clientCode);
   const active=mvs.filter(isActiveMovement);
   const debt=getClientDebt(clientCode);
   const totalVendido = active.filter(m=>m.type==='venda').reduce((s,m)=>s+m.total,0);
@@ -2616,7 +2626,7 @@ function shareExtratoPdf() {
   if (!cli) return;
   const { jsPDF } = window.jspdf;
   const doc = new jsPDF();
-  const mvs = data.movements.filter(m => m.clientCode === extratoClientCode).sort((a, b) => a.date.localeCompare(b.date));
+  const mvs = getStatementMovements(extratoClientCode);
   const active = mvs.filter(isActiveMovement);
   const debt = getClientDebt(extratoClientCode);
   const totalVendido = active.filter(m=>m.type==='venda').reduce((s,m)=>s+m.total,0);
@@ -2658,7 +2668,7 @@ function shareExtratoPdf() {
 function sendExtratoWhatsApp() {
   const cli = data.clients.find(c => c.code === extratoClientCode);
   if (!cli || !cli.phone) return showToast('Cliente sem telefone cadastrado!', true);
-  const mvs = data.movements.filter(m => m.clientCode === extratoClientCode).sort((a, b) => a.date.localeCompare(b.date));
+  const mvs = getStatementMovements(extratoClientCode);
   const debt = getClientDebt(extratoClientCode);
   let saldo = 0;
   let msg = `📄 *EXTRATO — ${cli.name}*\n`;
