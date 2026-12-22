@@ -3700,6 +3700,10 @@ async function handleAuth(event, session) {
 
 async function initNeon() {
   startAuthTimeout();
+  const isPasswordResetPage = () => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('password-reset') === '1' && Boolean(params.get('token'));
+  };
   try {
     const [supabaseSdk, nativeSdk] = await Promise.all([
       import(`${NEON_SDK_URL}/supabase`),
@@ -3713,13 +3717,14 @@ async function initNeon() {
     neonNative = nativeSdk.createClient(neonConfig);
 
     db.auth.onAuthStateChange((event, session) => {
+      // A checagem inicial da sessão não deve fechar um link de recuperação aberto.
+      if (isPasswordResetPage()) return;
       authResolved = true;
       clearTimeout(authTimeout);
       handleAuth(event, session);
     });
 
-    const params = new URLSearchParams(window.location.search);
-    if (params.has('token') && params.get('password-reset') === '1') {
+    if (isPasswordResetPage()) {
       authResolved = true;
       clearTimeout(authTimeout);
       showLoading(false);
