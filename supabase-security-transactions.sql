@@ -1,8 +1,78 @@
--- Pendura Aí — segurança multiusuário e operações financeiras atômicas
--- Execute este arquivo inteiro no SQL Editor do Supabase.
+-- Pendura Aí — esquema, segurança multiusuário e operações financeiras atômicas
+-- Compatível com Neon Postgres + Managed Better Auth + Data API.
 -- A transação garante que, se qualquer etapa falhar, nenhuma alteração seja aplicada.
 
 begin;
+
+-- Estrutura base. Os dados de teste do Supabase não são importados.
+create table if not exists public.profiles (
+  id uuid primary key,
+  email text not null,
+  name text not null,
+  is_approved boolean not null default false,
+  is_admin boolean not null default false,
+  deactivated_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.clients (
+  code text not null,
+  name text not null,
+  phone text not null default '',
+  user_id uuid not null,
+  created_at timestamptz not null default now(),
+  primary key (user_id, code)
+);
+
+create table if not exists public.products (
+  code text not null,
+  name text not null,
+  price numeric(14,2) not null check (price >= 0),
+  cost numeric(14,2) not null default 0 check (cost >= 0),
+  user_id uuid not null,
+  created_at timestamptz not null default now(),
+  primary key (user_id, code)
+);
+
+create table if not exists public.movements (
+  id text primary key,
+  type text not null check (type in ('venda', 'pagamento')),
+  client_code text not null,
+  client_name text not null,
+  product_code text not null,
+  product_name text not null,
+  qty integer not null check (qty > 0),
+  unit_price numeric(14,2) not null check (unit_price >= 0),
+  total numeric(14,2) not null check (total >= 0),
+  date date not null default current_date,
+  obs text not null default '',
+  user_id uuid not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.orders (
+  id text primary key,
+  client_code text not null,
+  client_name text not null,
+  total numeric(14,2) not null check (total >= 0),
+  delivery_date date,
+  obs text not null default '',
+  status text not null default 'pendente'
+    check (status in ('pendente', 'pronto', 'entregue')),
+  user_id uuid not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.order_items (
+  id text primary key,
+  order_id text not null references public.orders(id) on delete cascade,
+  product_code text not null,
+  product_name text not null,
+  qty integer not null check (qty > 0),
+  unit_price numeric(14,2) not null check (unit_price >= 0),
+  total numeric(14,2) not null check (total >= 0),
+  created_at timestamptz not null default now()
+);
 
 -- Interrompe antes de alterar políticas caso o banco não tenha o esquema esperado.
 do $$
@@ -40,8 +110,27 @@ end;
 $$;
 
 create schema if not exists private;
-revoke all on schema private from public, anon;
+revoke all on schema private from public, anonymous;
 grant usage on schema private to authenticated;
+
+-- O schema auth é gerenciado pelo Neon e não pode receber GRANT do dono do
+-- banco. O Data API injeta as claims verificadas no contexto da sessão; este
+-- helper expõe somente o sub em UUID para as políticas e RPCs.
+create or replace function private.current_user_id()
+returns uuid
+language sql
+stable
+security invoker
+set search_path = ''
+as $$
+  select nullif(
+    nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub',
+    ''
+  )::uuid;
+$$;
+
+revoke all on function private.current_user_id() from public, anonymous;
+grant execute on function private.current_user_id() to authenticated;
 
 create or replace function private.is_admin()
 returns boolean
@@ -53,7 +142,7 @@ as $$
   select exists (
     select 1
     from public.profiles p
-    where p.id = (select auth.uid())
+    where p.id = (select private.current_user_id())
       and p.is_admin is true
   );
 $$;
@@ -68,35 +157,57 @@ as $$
   select exists (
     select 1
     from public.profiles p
-    where p.id = (select auth.uid())
+    where p.id = (select private.current_user_id())
       and (p.is_approved is true or p.is_admin is true)
   );
 $$;
 
-revoke all on function private.is_admin() from public, anon;
-revoke all on function private.is_active_user() from public, anon;
+revoke all on function private.is_admin() from public, anonymous;
+revoke all on function private.is_active_user() from public, anonymous;
 grant execute on function private.is_admin() to authenticated;
 grant execute on function private.is_active_user() to authenticated;
 
--- Endurece as duas funções legadas já usadas pelo cadastro e pelas políticas
--- antigas. Todas as relações são qualificadas porque o search_path fica vazio.
-create or replace function public.handle_new_user()
-returns trigger
+-- Todo cadastro público começa pendente. O primeiro administrador é
+-- designado pelo proprietário do banco após a criação da conta.
+create or replace function public.pendura_register_profile(
+  p_email text,
+  p_name text
+)
+returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  v_uid uuid := private.current_user_id();
+  v_profile public.profiles%rowtype;
 begin
-  insert into public.profiles (id, email, name, is_approved, is_admin)
-  values (
-    new.id,
-    new.email,
-    coalesce(new.raw_user_meta_data->>'name', new.email),
-    false,
-    false
-  )
-  on conflict (id) do nothing;
-  return new;
+  if v_uid is null then
+    raise exception 'Acesso negado.' using errcode = '42501';
+  end if;
+
+  insert into public.profiles
+    (id, email, name, is_approved, is_admin)
+  values
+    (v_uid, lower(btrim(p_email)), coalesce(nullif(btrim(p_name), ''), p_email),
+     false, false)
+  on conflict (id) do update
+    set email = excluded.email,
+        name = case
+          when nullif(btrim(public.profiles.name), '') is null then excluded.name
+          else public.profiles.name
+        end
+  returning * into v_profile;
+
+  return jsonb_build_object(
+    'id', v_profile.id,
+    'email', v_profile.email,
+    'name', v_profile.name,
+    'is_approved', v_profile.is_approved,
+    'is_admin', v_profile.is_admin,
+    'deactivated_at', v_profile.deactivated_at,
+    'created_at', v_profile.created_at
+  );
 end;
 $$;
 
@@ -110,13 +221,14 @@ as $$
   select coalesce((
     select p.is_admin
     from public.profiles p
-    where p.id = (select auth.uid())
+    where p.id = (select private.current_user_id())
       and p.is_approved is true
   ), false);
 $$;
 
-revoke all on function public.handle_new_user() from public, anon;
-revoke all on function public.is_admin() from public, anon;
+revoke all on function public.pendura_register_profile(text, text) from public, anonymous;
+revoke all on function public.is_admin() from public, anonymous;
+grant execute on function public.pendura_register_profile(text, text) to authenticated;
 grant execute on function public.is_admin() to authenticated;
 
 -- Índices usados pelas políticas e pelos cálculos de saldo.
@@ -202,7 +314,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_item_count integer;
   v_distinct_ids integer;
@@ -270,7 +382,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_debt numeric;
 begin
@@ -325,7 +437,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_debt numeric;
 begin
   if v_uid is null or not private.is_active_user() then
@@ -369,7 +481,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_item_count integer;
   v_distinct_ids integer;
@@ -439,7 +551,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_status text;
   v_item_count integer;
@@ -518,7 +630,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_current_status text;
 begin
   if v_uid is null or not private.is_active_user() then
@@ -552,7 +664,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_order public.orders%rowtype;
   v_item_count integer;
   v_prefix text;
@@ -619,7 +731,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
 begin
   if v_uid is null or not private.is_active_user() then
     raise exception 'Acesso negado.' using errcode = '42501';
@@ -650,10 +762,10 @@ declare
   v_products integer := 0;
   v_clients integer := 0;
 begin
-  if auth.uid() is null or not private.is_admin() then
+  if private.current_user_id() is null or not private.is_admin() then
     raise exception 'Acesso restrito ao administrador.' using errcode = '42501';
   end if;
-  if p_user_id = auth.uid() then
+  if p_user_id = private.current_user_id() then
     raise exception 'O administrador não pode excluir a própria conta.' using errcode = '23514';
   end if;
 
@@ -687,7 +799,7 @@ as $$
 declare
   v_count bigint;
 begin
-  if auth.uid() is null or not private.is_admin() then
+  if private.current_user_id() is null or not private.is_admin() then
     raise exception 'Acesso restrito ao administrador.' using errcode = '42501';
   end if;
   select count(*) into v_count from public.clients c where c.user_id is null;
@@ -702,7 +814,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_clients integer := 0;
   v_products integer := 0;
   v_movements integer := 0;
@@ -729,18 +841,18 @@ end;
 $$;
 
 -- Funções RPC ficam disponíveis somente para usuários autenticados.
-revoke all on function public.pendura_backend_version() from public, anon;
-revoke all on function public.pendura_add_sale(text, date, text, jsonb) from public, anon;
-revoke all on function public.pendura_add_payment(text, text, numeric, date, text) from public, anon;
-revoke all on function public.pendura_delete_client(text) from public, anon;
-revoke all on function public.pendura_create_order(text, text, date, text, jsonb) from public, anon;
-revoke all on function public.pendura_update_order(text, text, date, text, jsonb) from public, anon;
-revoke all on function public.pendura_set_order_status(text, text) from public, anon;
-revoke all on function public.pendura_deliver_order(text, date, text) from public, anon;
-revoke all on function public.pendura_delete_order(text) from public, anon;
-revoke all on function public.pendura_admin_delete_user(uuid) from public, anon;
-revoke all on function public.pendura_admin_unowned_count() from public, anon;
-revoke all on function public.pendura_admin_claim_unowned() from public, anon;
+revoke all on function public.pendura_backend_version() from public, anonymous;
+revoke all on function public.pendura_add_sale(text, date, text, jsonb) from public, anonymous;
+revoke all on function public.pendura_add_payment(text, text, numeric, date, text) from public, anonymous;
+revoke all on function public.pendura_delete_client(text) from public, anonymous;
+revoke all on function public.pendura_create_order(text, text, date, text, jsonb) from public, anonymous;
+revoke all on function public.pendura_update_order(text, text, date, text, jsonb) from public, anonymous;
+revoke all on function public.pendura_set_order_status(text, text) from public, anonymous;
+revoke all on function public.pendura_deliver_order(text, date, text) from public, anonymous;
+revoke all on function public.pendura_delete_order(text) from public, anonymous;
+revoke all on function public.pendura_admin_delete_user(uuid) from public, anonymous;
+revoke all on function public.pendura_admin_unowned_count() from public, anonymous;
+revoke all on function public.pendura_admin_claim_unowned() from public, anonymous;
 
 grant execute on function public.pendura_backend_version() to authenticated;
 grant execute on function public.pendura_add_sale(text, date, text, jsonb) to authenticated;
@@ -781,45 +893,45 @@ alter table public.profiles enable row level security;
 
 create policy clients_select_own on public.clients
 for select to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy clients_insert_own on public.clients
 for insert to authenticated
-with check ((select private.is_active_user()) and user_id = (select auth.uid()));
+with check ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy clients_update_own on public.clients
 for update to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()))
-with check ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()))
+with check ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy products_select_own on public.products
 for select to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy products_insert_own on public.products
 for insert to authenticated
-with check ((select private.is_active_user()) and user_id = (select auth.uid()));
+with check ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy products_update_own on public.products
 for update to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()))
-with check ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()))
+with check ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy products_delete_own on public.products
 for delete to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy movements_select_own on public.movements
 for select to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy movements_delete_own on public.movements
 for delete to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy orders_select_own on public.orders
 for select to authenticated
-using ((select private.is_active_user()) and user_id = (select auth.uid()));
+using ((select private.is_active_user()) and user_id = (select private.current_user_id()));
 
 create policy order_items_select_own on public.order_items
 for select to authenticated
@@ -828,14 +940,14 @@ using (
   and exists (
     select 1 from public.orders o
     where o.id = order_items.order_id
-      and o.user_id = (select auth.uid())
+      and o.user_id = (select private.current_user_id())
   )
 );
 
 -- O próprio usuário precisa ler o perfil mesmo enquanto aguarda aprovação.
 create policy profiles_select_self_or_admin on public.profiles
 for select to authenticated
-using (id = (select auth.uid()) or (select private.is_admin()));
+using (id = (select private.current_user_id()) or (select private.is_admin()));
 
 create policy profiles_update_admin on public.profiles
 for update to authenticated

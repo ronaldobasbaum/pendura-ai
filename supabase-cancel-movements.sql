@@ -1,5 +1,5 @@
 -- Pendura Aí — cancelamento auditável de movimentações
--- Execute este arquivo inteiro no SQL Editor do Supabase.
+-- Compatível com Neon Postgres + Managed Better Auth + Data API.
 
 begin;
 
@@ -109,7 +109,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_item_count integer;
   v_distinct_ids integer;
@@ -201,7 +201,7 @@ set search_path = ''
 as $$
   select public.pendura_add_sale(
     'COMPAT-' || md5(
-      coalesce(auth.uid()::text, '') || clock_timestamp()::text || random()::text
+      coalesce(private.current_user_id()::text, '') || clock_timestamp()::text || random()::text
     ),
     p_client_code,
     p_date,
@@ -223,7 +223,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_client_name text;
   v_debt numeric;
   v_existing public.movements%rowtype;
@@ -296,7 +296,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_debt numeric;
 begin
   if v_uid is null or not private.is_active_user() then
@@ -340,7 +340,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_order public.orders%rowtype;
   v_item_count integer;
   v_transaction_id text;
@@ -414,7 +414,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid uuid := auth.uid();
+  v_uid uuid := private.current_user_id();
   v_transaction_id text;
   v_client_code text;
   v_type text;
@@ -521,9 +521,9 @@ end;
 $$;
 
 revoke all on function public.pendura_add_sale(text, text, date, text, jsonb)
-  from public, anon;
+  from public, anonymous;
 revoke all on function public.pendura_cancel_movement(text, text)
-  from public, anon;
+  from public, anonymous;
 grant execute on function public.pendura_add_sale(text, text, date, text, jsonb)
   to authenticated;
 grant execute on function public.pendura_cancel_movement(text, text)

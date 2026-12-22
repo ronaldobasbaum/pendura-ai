@@ -1014,9 +1014,16 @@
   <div class="modal" style="max-width:380px">
     <h2>🔑 Alterar Senha</h2>
     <div class="form-group" style="margin:1.5rem 0 1rem">
+      <label>Senha Atual</label>
+      <div class="pw-wrap">
+        <input type="password" id="change-pw-current" placeholder="Sua senha atual" autocomplete="current-password">
+        <button type="button" class="pw-toggle" onclick="togglePw('change-pw-current',this)" tabindex="-1">👁</button>
+      </div>
+    </div>
+    <div class="form-group" style="margin-bottom:1rem">
       <label>Nova Senha</label>
       <div class="pw-wrap">
-        <input type="password" id="change-pw-new" placeholder="Mínimo 6 caracteres" autocomplete="new-password"
+        <input type="password" id="change-pw-new" placeholder="Mínimo 8 caracteres" autocomplete="new-password"
           onkeydown="if(event.key==='Enter') changePassword()">
         <button type="button" class="pw-toggle" onclick="togglePw('change-pw-new',this)" tabindex="-1">👁</button>
       </div>
@@ -1158,7 +1165,7 @@
     <div class="form-group">
       <label>Senha</label>
       <div class="pw-wrap">
-        <input type="password" id="reg-password" placeholder="Mínimo 6 caracteres" autocomplete="new-password"
+        <input type="password" id="reg-password" placeholder="Mínimo 8 caracteres" autocomplete="new-password"
           onkeydown="if(event.key==='Enter') signUp()">
         <button type="button" class="pw-toggle" onclick="togglePw('reg-password',this)" tabindex="-1">👁</button>
       </div>
@@ -1193,7 +1200,7 @@
     <div class="form-group">
       <label>Nova Senha</label>
       <div class="pw-wrap">
-        <input type="password" id="reset-password" placeholder="Mínimo 6 caracteres" autocomplete="new-password"
+        <input type="password" id="reset-password" placeholder="Mínimo 8 caracteres" autocomplete="new-password"
           onkeydown="if(event.key==='Enter') resetPassword()">
         <button type="button" class="pw-toggle" onclick="togglePw('reset-password',this)" tabindex="-1">👁</button>
       </div>
@@ -1215,29 +1222,15 @@
   </div>
 </div>
 
-<script src="supabase_min.js"></script>
 <script src="jspdf.umd.min.js"></script>
 <script>
-// ===== SUPABASE =====
-const SUPABASE_URL = 'https://tpdwmbokgtrztilluloa.supabase.co';
-const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRwZHdtYm9rZ3RyenRpbGx1bG9hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI5MTM3NDUsImV4cCI6MjA4ODQ4OTc0NX0.7nIw2xpjQBAzcU-bdL0mUyHw5P6WTBCDKx6AxmT8Z6g';
-const _safeStorage = {
-  getItem: (k) => { try { return localStorage.getItem(k); } catch(e) { return null; } },
-  setItem: (k, v) => { try { localStorage.setItem(k, v); } catch(e) {} },
-  removeItem: (k) => { try { localStorage.removeItem(k); } catch(e) {} }
-};
-const _safeFetch = (url, options = {}) => {
-  if (options.signal) return fetch(url, options);
-  const ctrl = new AbortController();
-  const tid = setTimeout(() => ctrl.abort(), 30000);
-  return fetch(url, { ...options, signal: ctrl.signal })
-    .then(r => { clearTimeout(tid); return r; })
-    .catch(e => { clearTimeout(tid); throw e; });
-};
-const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
-  auth: { storage: _safeStorage, storageKey: 'pendura-ai-auth', persistSession: true, detectSessionInUrl: true },
-  global: { fetch: _safeFetch }
-});
+// ===== NEON =====
+const NEON_AUTH_URL = 'https://ep-steep-darkness-b62dd854.neonauth.c-2.sa-east-1.aws.neon.tech/neondb/auth';
+const NEON_DATA_API_URL = 'https://ep-steep-darkness-b62dd854.apirest.c-2.sa-east-1.aws.neon.tech/neondb/rest/v1';
+const NEON_SDK_VERSION = '0.10.3';
+const NEON_SDK_URL = `https://esm.sh/@neon/neon-js@${NEON_SDK_VERSION}`;
+let db = null;
+let neonNative = null;
 
 // ===== STATE =====
 let data = { clients: [], products: [], movements: [], orders: [] };
@@ -1293,8 +1286,10 @@ async function forgotPassword() {
   if (!email) return showToast('Informe seu email!', true);
   const btn = document.getElementById('auth-forgot-btn');
   btn.disabled = true; btn.textContent = 'Enviando...';
-  const { error } = await db.auth.resetPasswordForEmail(email, {
-    redirectTo: window.location.href
+  const resetUrl = `${window.location.origin}${window.location.pathname}?password-reset=1`;
+  const { error } = await neonNative.auth.requestPasswordReset({
+    email,
+    redirectTo: resetUrl
   });
   btn.disabled = false; btn.textContent = 'Enviar Link';
   if (error) return showToast(error.message, true);
@@ -1304,25 +1299,36 @@ async function forgotPassword() {
 
 async function resetPassword() {
   const password = document.getElementById('reset-password').value;
-  if (password.length < 6) return showToast('Senha deve ter pelo menos 6 caracteres!', true);
+  if (password.length < 8) return showToast('Senha deve ter pelo menos 8 caracteres!', true);
+  const token = new URLSearchParams(window.location.search).get('token');
+  if (!token) return showToast('Link de recuperação inválido ou expirado.', true);
   const btn = document.getElementById('auth-reset-btn');
   btn.disabled = true; btn.textContent = 'Salvando...';
-  const { error } = await db.auth.updateUser({ password });
+  const { error } = await neonNative.auth.resetPassword({ newPassword: password, token });
   btn.disabled = false; btn.textContent = 'Salvar Nova Senha';
   if (error) return showToast(error.message, true);
+  window.history.replaceState({}, '', window.location.pathname);
   showToast('Senha alterada com sucesso!');
+  showAuthScreen('login');
 }
 
 async function changePassword() {
+  const currentPassword = document.getElementById('change-pw-current').value;
   const password = document.getElementById('change-pw-new').value;
-  if (password.length < 6) return showToast('Senha deve ter pelo menos 6 caracteres!', true);
+  if (!currentPassword) return showToast('Informe sua senha atual!', true);
+  if (password.length < 8) return showToast('Senha deve ter pelo menos 8 caracteres!', true);
   const btn = document.getElementById('change-pw-btn');
   btn.disabled = true; btn.textContent = 'Salvando...';
-  const { error } = await db.auth.updateUser({ password });
+  const { error } = await neonNative.auth.changePassword({
+    currentPassword,
+    newPassword: password,
+    revokeOtherSessions: true
+  });
   btn.disabled = false; btn.textContent = 'Salvar';
   if (error) return showToast(error.message, true);
   showToast('Senha alterada com sucesso!');
   closeModal('modal-change-pw');
+  document.getElementById('change-pw-current').value = '';
   document.getElementById('change-pw-new').value = '';
 }
 
@@ -1342,7 +1348,7 @@ async function signIn() {
   btn.disabled = true; btn.textContent = 'Entrando...';
   const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 30000));
   try {
-    const { error } = await Promise.race([
+    const { data: authData, error } = await Promise.race([
       db.auth.signInWithPassword({ email, password }),
       timeout
     ]);
@@ -1352,6 +1358,8 @@ async function signIn() {
       } else {
         showToast(error.message, true);
       }
+    } else if (authData?.session) {
+      await handleAuth('SIGNED_IN', authData.session);
     }
   } catch (e) {
     console.error('signIn error:', e);
@@ -1370,14 +1378,19 @@ async function signUp() {
   const email = document.getElementById('reg-email').value.trim();
   const password = document.getElementById('reg-password').value;
   if (!name || !email || !password) return showToast('Preencha todos os campos!', true);
-  if (password.length < 6) return showToast('Senha deve ter pelo menos 6 caracteres!', true);
+  if (password.length < 8) return showToast('Senha deve ter pelo menos 8 caracteres!', true);
   const btn = document.getElementById('auth-register-btn');
   btn.disabled = true; btn.textContent = 'Criando conta...';
-  const { error } = await db.auth.signUp({ email, password, options: { data: { name } } });
+  const { data: authData, error } = await db.auth.signUp({ email, password, options: { data: { name } } });
   btn.disabled = false; btn.textContent = 'Criar Conta';
   if (error) return showToast(error.message, true);
-  showToast('Conta criada! Aguarde a aprovação do administrador.');
-  showAuthScreen('pending');
+  showToast('Conta criada com sucesso!');
+  if (authData?.session) {
+    await handleAuth('SIGNED_IN', authData.session);
+  } else {
+    showToast('Verifique seu email e depois faça login.');
+    showAuthScreen('login');
+  }
 }
 
 async function signOut() {
@@ -1422,7 +1435,7 @@ function showToast(msg, err) {
 }
 function showLoading(v) { document.getElementById('loading-overlay').style.display=v?'flex':'none'; }
 
-// ===== CARREGAR DADOS DO SUPABASE =====
+// ===== CARREGAR DADOS DO NEON =====
 async function loadAll() {
   showLoading(true);
   try {
@@ -3613,14 +3626,18 @@ document.getElementById('modal-change-pw').addEventListener('click', function(e)
 
 // ===== AUTH STATE CHANGE =====
 let authResolved = false;
-const authTimeout = setTimeout(() => {
-  if (!authResolved) {
-    console.warn('Auth timeout — forçando tela de login');
-    localStorage.removeItem('pendura-ai-auth');
-    showLoading(false);
-    showAuthScreen('login');
-  }
-}, 8000);
+let authTimeout = null;
+
+function startAuthTimeout() {
+  clearTimeout(authTimeout);
+  authTimeout = setTimeout(() => {
+    if (!authResolved) {
+      console.warn('Auth timeout — forçando tela de login');
+      showLoading(false);
+      showAuthScreen('login');
+    }
+  }, 12000);
+}
 
 async function handleAuth(event, session) {
   try {
@@ -3635,10 +3652,20 @@ async function handleAuth(event, session) {
       return;
     }
     currentUser = session.user;
-    const { data: profile, error: profileError } = await db.from('profiles').select('*').eq('id', currentUser.id).single();
+    let { data: profile, error: profileError } = await db.from('profiles').select('*').eq('id', currentUser.id).single();
+    if (profileError?.code === 'PGRST116') {
+      const profileName = currentUser.user_metadata?.name || currentUser.name || currentUser.email;
+      const registration = await db.rpc('pendura_register_profile', {
+        p_email: currentUser.email,
+        p_name: profileName
+      });
+      if (registration.error) throw registration.error;
+      profile = registration.data;
+      profileError = null;
+    }
     if (profileError) {
       console.error('profile error:', profileError);
-      if (profileError.code === 'PGRST116' || profileError.message?.includes('JWT')) {
+      if (profileError.message?.includes('JWT')) {
         await db.auth.signOut();
         showLoading(false);
         showAuthScreen('login');
@@ -3661,11 +3688,53 @@ async function handleAuth(event, session) {
   }
 }
 
-db.auth.onAuthStateChange((event, session) => {
-  authResolved = true;
-  clearTimeout(authTimeout);
-  handleAuth(event, session);
-});
+async function initNeon() {
+  startAuthTimeout();
+  try {
+    const [supabaseSdk, nativeSdk] = await Promise.all([
+      import(`${NEON_SDK_URL}/supabase`),
+      import(NEON_SDK_URL)
+    ]);
+    const neonConfig = {
+      auth: { url: NEON_AUTH_URL },
+      dataApi: { url: NEON_DATA_API_URL }
+    };
+    db = supabaseSdk.createClient(neonConfig);
+    neonNative = nativeSdk.createClient(neonConfig);
+
+    db.auth.onAuthStateChange((event, session) => {
+      authResolved = true;
+      clearTimeout(authTimeout);
+      handleAuth(event, session);
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('token') && params.get('password-reset') === '1') {
+      authResolved = true;
+      clearTimeout(authTimeout);
+      showLoading(false);
+      showAuthScreen('reset');
+      return;
+    }
+
+    const { data: sessionData, error } = await db.auth.getSession();
+    if (error) throw error;
+    if (!authResolved) {
+      authResolved = true;
+      clearTimeout(authTimeout);
+      await handleAuth('INITIAL_SESSION', sessionData?.session || null);
+    }
+  } catch (error) {
+    authResolved = true;
+    clearTimeout(authTimeout);
+    console.error('Falha ao iniciar Neon:', error);
+    showLoading(false);
+    showAuthScreen('login');
+    showToast('Não foi possível conectar ao servidor. Tente novamente.', true);
+  }
+}
+
+initNeon();
 </script>
 </body>
 </html>
